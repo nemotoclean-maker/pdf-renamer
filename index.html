@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>報告書PDF自動リネーム</title>
+<style>
+  :root { --accent: #1f5f8b; --bg: #f4f6f8; --card: #fff; --line: #ddd; }
+  * { box-sizing: border-box; }
+  body { font-family: "Yu Gothic UI", "Meiryo", sans-serif; margin: 0; background: var(--bg); color: #222; }
+  header { background: var(--accent); color: #fff; padding: 10px 20px; }
+  header h1 { font-size: 18px; margin: 0 0 2px; }
+  header .sub { font-size: 12px; opacity: .9; }
+  main { max-width: 860px; margin: 0 auto; padding: 16px; }
+  #drop { margin: 4px 0 14px; border: 2px dashed #aaa; border-radius: 8px; padding: 30px; text-align: center; color: #777; background: #fafbfc; cursor: pointer; }
+  #drop.over { border-color: var(--accent); background: #eaf2f8; color: var(--accent); }
+  .row { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; display: flex; gap: 12px; align-items: center; }
+  .row .orig { width: 220px; font-size: 12px; color: #777; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
+  .row .status { width: 90px; font-size: 12px; flex-shrink: 0; text-align: center; }
+  .row input { flex: 1; padding: 6px 9px; border: 1px solid var(--line); border-radius: 5px; font-size: 14px; font-family: inherit; }
+  .row button { border: 1px solid var(--line); background: #fff; border-radius: 5px; padding: 6px 12px; cursor: pointer; font-size: 13px; flex-shrink: 0; }
+  .row button:hover { background: #f0f2f4; }
+  .ok { color: #27ae60; } .ng { color: #e74c3c; } .working { color: #e67e22; }
+  #bar { position: sticky; bottom: 0; background: linear-gradient(transparent, var(--bg) 30%); padding: 14px 0; text-align: center; }
+  #dlall { background: var(--accent); color: #fff; font-size: 16px; border: none; border-radius: 8px; padding: 12px 40px; cursor: pointer; }
+  #dlall:disabled { background: #8fa9bd; cursor: default; }
+  #note { margin-top: 8px; font-size: 12px; color: #888; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📄 報告書PDF自動リネーム</h1>
+  <div class="sub">スキャンした報告書PDFを入れると、OCRで「お客様名」と「施工日時」を読み取って「2026_06_25がっとん京急鶴見店.pdf」の形にリネームします。ファイル名は手直ししてからダウンロードできます。</div>
+</header>
+<main>
+  <div id="drop">ここに報告書PDFをドラッグ&ドロップ（複数OK / クリックで選択）</div>
+  <input type="file" id="file" accept="application/pdf" multiple style="display:none">
+  <div id="rows"></div>
+  <div id="bar">
+    <button id="dlall" disabled>⬇ まとめてZIPでダウンロード</button>
+    <div id="note">OCRにはGoogle Cloud Vision APIを使用します（PDFの1〜3ページ目を解析）。</div>
+  </div>
+</main>
+
+<script src="pdf.min.js"></script>
+<script src="jszip.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js';
+const API_KEY = 'AIzaSyD-dqs7P3BZFutephK0gw_IFALeTqOASM0';  // リファラー制限+Vision限定キー
+const MAX_PAGES = 3;
+
+const items = [];  // {file, name, status, bytes}
+const rowsEl = document.getElementById('rows');
+const dlall = document.getElementById('dlall');
+
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
+fileInput.onchange = () => { addFiles(fileInput.files); fileInput.value = ''; };
+
+function addFiles(files) {
+  [...files].forEach(f => {
+    if (!f.name.toLowerCase().endsWith('.pdf')) return;
+    const item = { file: f, name: '', status: '待機中', cls: '', bytes: null };
+    items.push(item);
+    process(item);
+  });
+  render();
+}
+
+function render() {
+  rowsEl.innerHTML = '';
+  items.forEach((it, i) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = `
+      <div class="orig" title="${esc(it.file.name)}">${esc(it.file.name)}</div>
+      <div class="status ${it.cls}">${it.status}</div>
+      <input value="${esc(it.name)}" placeholder="(未抽出 — 手入力できます)" ${it.bytes ? '' : 'disabled'}>
+      <button data-a="dl" ${it.bytes && it.name ? '' : 'disabled'}>⬇ DL</button>
+      <button data-a="del">🗑</button>`;
+    row.querySelector('input').oninput = e => { it.name = e.target.value; updateDlAll(); };
+    row.querySelector('[data-a=dl]').onclick = () => downloadOne(it);
+    row.querySelector('[data-a=del]').onclick = () => { items.splice(i, 1); render(); updateDlAll(); };
+    rowsEl.appendChild(row);
+  });
+  updateDlAll();
+}
+function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
+function updateDlAll() {
+  dlall.disabled = !items.some(it => it.bytes && it.name);
+}
+
+async function process(item) {
+  try {
+    item.status = 'PDF読込中'; item.cls = 'working'; render();
+    const buf = await item.file.arrayBuffer();
+    item.bytes = new Uint8Array(buf.slice(0));  // ダウンロード用に元PDFを保持
+
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    const pages = Math.min(pdf.numPages, MAX_PAGES);
+    let fullText = '';
+    for (let p = 1; p <= pages; p++) {
+      item.status = `OCR中 ${p}/${pages}`; render();
+      const page = await pdf.getPage(p);
+      const vp = page.getViewport({ scale: 1 });
+      const scale = Math.min(3, 2000 / Math.max(vp.width, vp.height));
+      const v2 = page.getViewport({ scale });
+      const cv = document.createElement('canvas');
+      cv.width = Math.round(v2.width); cv.height = Math.round(v2.height);
+      await page.render({ canvasContext: cv.getContext('2d'), viewport: v2 }).promise;
+      const b64 = cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+      fullText += await ocr(b64) + '\n';
+    }
+
+    // 店舗名・日付の抽出（Python版と同じ正規表現）
+    const storeMatch = fullText.match(/お客様\s*([\s\S]*?)\s*様/);
+    const store = storeMatch ? storeMatch[1].replace(/\s+/g, '') : '';
+    const dateMatch = fullText.match(/施工日時\s*([0-9]{4})年?\s*([0-9]{1,2})月?\s*([0-9]{1,2})日?/);
+    let dateStr = '';
+    if (dateMatch) {
+      dateStr = `${dateMatch[1]}_${String(+dateMatch[2]).padStart(2, '0')}_${String(+dateMatch[3]).padStart(2, '0')}`;
+    }
+    if (dateStr || store) {
+      item.name = sanitize(`${dateStr}${store}.pdf`);
+      item.status = '抽出OK'; item.cls = 'ok';
+    } else {
+      item.name = '';
+      item.status = '抽出失敗'; item.cls = 'ng';
+    }
+  } catch (e) {
+    item.status = 'エラー'; item.cls = 'ng';
+    item.name = '';
+    console.error(e);
+  }
+  render();
+}
+
+async function ocr(b64) {
+  const res = await fetch('https://vision.googleapis.com/v1/images:annotate?key=' + API_KEY, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      requests: [{
+        image: { content: b64 },
+        features: [{ type: 'DOCUMENT_TEXT_DETECTION' }],
+        imageContext: { languageHints: ['ja'] },
+      }],
+    }),
+  });
+  const j = await res.json();
+  if (j.error) throw new Error(j.error.message);
+  const r = j.responses && j.responses[0];
+  if (r && r.error) throw new Error(r.error.message);
+  return (r && r.fullTextAnnotation && r.fullTextAnnotation.text) || '';
+}
+
+function sanitize(name) {
+  return name.replace(/[\\\/:*?"<>|]/g, '');
+}
+
+function downloadOne(it) {
+  const blob = new Blob([it.bytes], { type: 'application/pdf' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = sanitize(it.name.endsWith('.pdf') ? it.name : it.name + '.pdf');
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+dlall.onclick = async () => {
+  const zip = new JSZip();
+  const used = new Set();
+  items.forEach(it => {
+    if (!it.bytes || !it.name) return;
+    let n = sanitize(it.name.endsWith('.pdf') ? it.name : it.name + '.pdf');
+    let base = n.slice(0, -4), i = 2;
+    while (used.has(n)) { n = `${base}(${i++}).pdf`; }
+    used.add(n);
+    zip.file(n, it.bytes);
+  });
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'リネーム済みPDF.zip';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+};
+</script>
+</body>
+</html>
