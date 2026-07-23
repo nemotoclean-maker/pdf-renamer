@@ -33,6 +33,9 @@
   <div class="sub">スキャンした報告書PDFを入れると、OCRで「お客様名」と「施工日時」を読み取って「2026_06_25がっとん京急鶴見店.pdf」の形にリネームします。ファイル名は手直ししてからダウンロードできます。</div>
 </header>
 <main>
+  <div style="margin: 4px 0 8px; font-size: 14px;">
+    <label><input type="checkbox" id="split" checked> 連結PDFを自動分割する（「お客様」欄があるページを新しい報告書の先頭として切り分け）</label>
+  </div>
   <div id="drop">ここに報告書PDFをドラッグ&ドロップ（複数OK / クリックで選択）</div>
   <input type="file" id="file" accept="application/pdf" multiple style="display:none">
   <div id="rows"></div>
@@ -44,12 +47,13 @@
 
 <script src="pdf.min.js"></script>
 <script src="jszip.min.js"></script>
+<script src="pdf-lib.min.js"></script>
 <script>
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js';
 const API_KEY = 'AIzaSyD-dqs7P3BZFutephK0gw_IFALeTqOASM0';  // リファラー制限+Vision限定キー
-const MAX_PAGES = 3;
+const MAX_PAGES = 30;  // 1ファイルあたりの最大解析ページ数
 
-const items = [];  // {file, name, status, bytes}
+const items = [];  // {label, name, status, cls, bytes}
 const rowsEl = document.getElementById('rows');
 const dlall = document.getElementById('dlall');
 
@@ -64,9 +68,9 @@ fileInput.onchange = () => { addFiles(fileInput.files); fileInput.value = ''; };
 function addFiles(files) {
   [...files].forEach(f => {
     if (!f.name.toLowerCase().endsWith('.pdf')) return;
-    const item = { file: f, name: '', status: '待機中', cls: '', bytes: null };
+    const item = { label: f.name, name: '', status: '待機中', cls: '', bytes: null };
     items.push(item);
-    process(item);
+    process(f, item);
   });
   render();
 }
@@ -77,7 +81,7 @@ function render() {
     const row = document.createElement('div');
     row.className = 'row';
     row.innerHTML = `
-      <div class="orig" title="${esc(it.file.name)}">${esc(it.file.name)}</div>
+      <div class="orig" title="${esc(it.label)}">${esc(it.label)}</div>
       <div class="status ${it.cls}">${it.status}</div>
       <input value="${esc(it.name)}" placeholder="(未抽出 — 手入力できます)" ${it.bytes ? '' : 'disabled'}>
       <button data-a="dl" ${it.bytes && it.name ? '' : 'disabled'}>⬇ DL</button>
@@ -94,17 +98,35 @@ function updateDlAll() {
   dlall.disabled = !items.some(it => it.bytes && it.name);
 }
 
-async function process(item) {
+// テキストから店舗名・日付を抽出（Python版と同じ正規表現）
+function extract(text) {
+  const storeMatch = text.match(/お客様\s*([\s\S]*?)\s*様/);
+  const store = storeMatch ? storeMatch[1].replace(/\s+/g, '') : '';
+  const dateMatch = text.match(/施工日時\s*([0-9]{4})年?\s*([0-9]{1,2})月?\s*([0-9]{1,2})日?/);
+  const dateStr = dateMatch
+    ? `${dateMatch[1]}_${String(+dateMatch[2]).padStart(2, '0')}_${String(+dateMatch[3]).padStart(2, '0')}`
+    : '';
+  return { store, dateStr };
+}
+
+function isHeaderPage(text) {
+  // 報告書の1ページ目らしさ: 「お客様 ◯◯ 様」または「施工日時」がある
+  return /お客様[\s\S]{0,60}様/.test(text) || /施工日時/.test(text);
+}
+
+async function process(file, item) {
   try {
     item.status = 'PDF読込中'; item.cls = 'working'; render();
-    const buf = await item.file.arrayBuffer();
-    item.bytes = new Uint8Array(buf.slice(0));  // ダウンロード用に元PDFを保持
+    const buf = await file.arrayBuffer();
+    const origBytes = new Uint8Array(buf.slice(0));
 
     const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
-    const pages = Math.min(pdf.numPages, MAX_PAGES);
-    let fullText = '';
-    for (let p = 1; p <= pages; p++) {
-      item.status = `OCR中 ${p}/${pages}`; render();
+    const nPages = Math.min(pdf.numPages, MAX_PAGES);
+
+    // 全ページをOCR
+    const pageTexts = [];
+    for (let p = 1; p <= nPages; p++) {
+      item.status = `OCR ${p}/${nPages}`; render();
       const page = await pdf.getPage(p);
       const vp = page.getViewport({ scale: 1 });
       const scale = Math.min(3, 2000 / Math.max(vp.width, vp.height));
@@ -113,24 +135,57 @@ async function process(item) {
       cv.width = Math.round(v2.width); cv.height = Math.round(v2.height);
       await page.render({ canvasContext: cv.getContext('2d'), viewport: v2 }).promise;
       const b64 = cv.toDataURL('image/jpeg', 0.85).split(',')[1];
-      fullText += await ocr(b64) + '\n';
+      pageTexts.push(await ocr(b64));
     }
 
-    // 店舗名・日付の抽出（Python版と同じ正規表現）
-    const storeMatch = fullText.match(/お客様\s*([\s\S]*?)\s*様/);
-    const store = storeMatch ? storeMatch[1].replace(/\s+/g, '') : '';
-    const dateMatch = fullText.match(/施工日時\s*([0-9]{4})年?\s*([0-9]{1,2})月?\s*([0-9]{1,2})日?/);
-    let dateStr = '';
-    if (dateMatch) {
-      dateStr = `${dateMatch[1]}_${String(+dateMatch[2]).padStart(2, '0')}_${String(+dateMatch[3]).padStart(2, '0')}`;
-    }
-    if (dateStr || store) {
-      item.name = sanitize(`${dateStr}${store}.pdf`);
-      item.status = '抽出OK'; item.cls = 'ok';
+    // ページのグループ化（分割ON かつ 複数ページ かつ ヘッダページが2つ以上）
+    const splitOn = document.getElementById('split').checked;
+    const headerFlags = pageTexts.map(isHeaderPage);
+    const headerCount = headerFlags.filter(Boolean).length;
+    let groups;  // ページ番号(0始まり)の配列の配列
+    if (splitOn && nPages > 1 && headerCount >= 2) {
+      groups = [];
+      let cur = [];
+      pageTexts.forEach((t, i) => {
+        if (headerFlags[i] && cur.length > 0) { groups.push(cur); cur = []; }
+        cur.push(i);
+      });
+      if (cur.length) groups.push(cur);
     } else {
-      item.name = '';
-      item.status = '抽出失敗'; item.cls = 'ng';
+      groups = [pageTexts.map((_, i) => i)];
     }
+
+    // グループごとにファイル化
+    const idx = items.indexOf(item);
+    const newItems = [];
+    for (let g = 0; g < groups.length; g++) {
+      const pages = groups[g];
+      const text = pages.map(i => pageTexts[i]).join('\n');
+      const { store, dateStr } = extract(text);
+      let bytes;
+      if (groups.length === 1 && pdf.numPages <= MAX_PAGES) {
+        bytes = origBytes;  // 分割なしなら元PDFそのまま
+      } else {
+        item.status = `分割中 ${g + 1}/${groups.length}`; render();
+        const src = await PDFLib.PDFDocument.load(origBytes);
+        const out = await PDFLib.PDFDocument.create();
+        const copied = await out.copyPages(src, pages);
+        copied.forEach(pg => out.addPage(pg));
+        bytes = await out.save();
+      }
+      const label = groups.length === 1
+        ? file.name
+        : `${file.name} (p${pages[0] + 1}${pages.length > 1 ? '-' + (pages[pages.length - 1] + 1) : ''})`;
+      const ok = !!(dateStr || store);
+      newItems.push({
+        label,
+        name: ok ? sanitize(`${dateStr}${store}.pdf`) : '',
+        status: ok ? '抽出OK' : '抽出失敗',
+        cls: ok ? 'ok' : 'ng',
+        bytes,
+      });
+    }
+    items.splice(idx, 1, ...newItems);
   } catch (e) {
     item.status = 'エラー'; item.cls = 'ng';
     item.name = '';
