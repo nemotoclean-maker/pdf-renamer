@@ -21,6 +21,14 @@
   .row button { border: 1px solid var(--line); background: #fff; border-radius: 5px; padding: 6px 12px; cursor: pointer; font-size: 13px; flex-shrink: 0; }
   .row button:hover { background: #f0f2f4; }
   .ok { color: #27ae60; } .ng { color: #e74c3c; } .working { color: #e67e22; }
+  .row .thumb { width: 46px; height: 62px; object-fit: cover; object-position: top; background: #eee; border: 1px solid var(--line); border-radius: 3px; cursor: zoom-in; flex-shrink: 0; }
+  .row .thumb.empty { visibility: hidden; }
+  #pv { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.8); z-index: 10; overflow-y: auto; text-align: center; padding: 20px 0 40px; }
+  #pv.show { display: block; }
+  #pv .pvhead { position: sticky; top: 0; z-index: 11; padding: 4px 0 10px; }
+  #pv .pvhead span { background: #fff; border-radius: 8px; padding: 8px 16px; font-size: 14px; }
+  #pv .pvhead button { margin-left: 10px; border: none; background: var(--accent); color: #fff; border-radius: 6px; padding: 8px 20px; font-size: 14px; cursor: pointer; }
+  #pv canvas { display: block; margin: 10px auto; max-width: 92vw; background: #fff; box-shadow: 0 2px 12px rgba(0,0,0,.5); }
   #bar { position: sticky; bottom: 0; background: linear-gradient(transparent, var(--bg) 30%); padding: 14px 0; text-align: center; }
   #dlall { background: var(--accent); color: #fff; font-size: 16px; border: none; border-radius: 8px; padding: 12px 40px; cursor: pointer; }
   #dlall:disabled { background: #8fa9bd; cursor: default; }
@@ -41,9 +49,14 @@
   <div id="rows"></div>
   <div id="bar">
     <button id="dlall" disabled>⬇ まとめてZIPでダウンロード</button>
-    <div id="note">OCRにはGoogle Cloud Vision APIを使用します（PDFの1〜3ページ目を解析）。</div>
+    <div id="note">OCRにはGoogle Cloud Vision APIを使用します。サムネイルをクリックするとPDFの中身を確認できます。</div>
   </div>
 </main>
+
+<div id="pv">
+  <div class="pvhead"><span id="pvname"></span><button id="pvclose">✖ 閉じる</button></div>
+  <div id="pvpages"></div>
+</div>
 
 <script src="pdf.min.js"></script>
 <script src="jszip.min.js"></script>
@@ -81,11 +94,13 @@ function render() {
     const row = document.createElement('div');
     row.className = 'row';
     row.innerHTML = `
+      <img class="thumb ${it.thumb ? '' : 'empty'}" ${it.thumb ? `src="${it.thumb}"` : ''} title="クリックでPDFを確認">
       <div class="orig" title="${esc(it.label)}">${esc(it.label)}</div>
       <div class="status ${it.cls}">${it.status}</div>
       <input value="${esc(it.name)}" placeholder="(未抽出 — 手入力できます)" ${it.bytes ? '' : 'disabled'}>
       <button data-a="dl" ${it.bytes && it.name ? '' : 'disabled'}>⬇ DL</button>
       <button data-a="del">🗑</button>`;
+    row.querySelector('.thumb').onclick = () => { if (it.bytes) openPreview(it); };
     row.querySelector('input').oninput = e => { it.name = e.target.value; updateDlAll(); };
     row.querySelector('[data-a=dl]').onclick = () => downloadOne(it);
     row.querySelector('[data-a=del]').onclick = () => { items.splice(i, 1); render(); updateDlAll(); };
@@ -123,8 +138,9 @@ async function process(file, item) {
     const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
     const nPages = Math.min(pdf.numPages, MAX_PAGES);
 
-    // 全ページをOCR
+    // 全ページをOCR（同時にサムネイルも作る）
     const pageTexts = [];
+    const pageThumbs = [];
     for (let p = 1; p <= nPages; p++) {
       item.status = `OCR ${p}/${nPages}`; render();
       const page = await pdf.getPage(p);
@@ -135,6 +151,12 @@ async function process(file, item) {
       cv.width = Math.round(v2.width); cv.height = Math.round(v2.height);
       await page.render({ canvasContext: cv.getContext('2d'), viewport: v2 }).promise;
       const b64 = cv.toDataURL('image/jpeg', 0.85).split(',')[1];
+      // サムネイル（幅120px）
+      const tcv = document.createElement('canvas');
+      tcv.width = 120;
+      tcv.height = Math.round(cv.height * 120 / cv.width);
+      tcv.getContext('2d').drawImage(cv, 0, 0, tcv.width, tcv.height);
+      pageThumbs.push(tcv.toDataURL('image/jpeg', 0.7));
       pageTexts.push(await ocr(b64));
     }
 
@@ -183,6 +205,7 @@ async function process(file, item) {
         status: ok ? '抽出OK' : '抽出失敗',
         cls: ok ? 'ok' : 'ng',
         bytes,
+        thumb: pageThumbs[pages[0]],
       });
     }
     items.splice(idx, 1, ...newItems);
@@ -215,6 +238,34 @@ async function ocr(b64) {
 
 function sanitize(name) {
   return name.replace(/[\\\/:*?"<>|]/g, '');
+}
+
+// ---------- PDFプレビュー ----------
+const pv = document.getElementById('pv');
+const pvPages = document.getElementById('pvpages');
+document.getElementById('pvclose').onclick = () => { pv.classList.remove('show'); pvPages.innerHTML = ''; };
+pv.onclick = e => { if (e.target === pv) { pv.classList.remove('show'); pvPages.innerHTML = ''; } };
+
+async function openPreview(it) {
+  document.getElementById('pvname').textContent = it.name || it.label;
+  pvPages.innerHTML = '';
+  pv.classList.add('show');
+  try {
+    // pdf.jsはバッファを消費することがあるためコピーを渡す
+    const pdf = await pdfjsLib.getDocument({ data: it.bytes.slice(0) }).promise;
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const vp = page.getViewport({ scale: 1 });
+      const scale = Math.min(2, (Math.min(window.innerWidth * 0.9, 900)) / vp.width);
+      const v2 = page.getViewport({ scale });
+      const cv = document.createElement('canvas');
+      cv.width = Math.round(v2.width); cv.height = Math.round(v2.height);
+      pvPages.appendChild(cv);
+      await page.render({ canvasContext: cv.getContext('2d'), viewport: v2 }).promise;
+    }
+  } catch (e) {
+    pvPages.textContent = 'プレビュー失敗: ' + e;
+  }
 }
 
 function downloadOne(it) {
