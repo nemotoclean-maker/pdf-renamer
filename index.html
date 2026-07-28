@@ -38,7 +38,7 @@
 <body>
 <header>
   <h1>📄 報告書PDF自動リネーム</h1>
-  <div class="sub">スキャンした報告書PDFを入れると、OCRで「お客様名」と「施工日時」を読み取って「2026_06_25がっとん京急鶴見店.pdf」の形にリネームします。ファイル名は手直ししてからダウンロードできます。</div>
+  <div class="sub">スキャンした報告書PDFを入れると、OCRで「お客様名」と「施工日時」を読み取って「2026_06_25がっとん京急鶴見店.pdf」の形にリネームします。ファイル名は手直ししてからダウンロードできます。<br>トリドール物件（丸亀製麺・コナズ珈琲など）は業態名と店舗名の間に全角スペースが入ります（例：2026_06_24丸亀製麺　JR有楽町駅店.pdf）。</div>
 </header>
 <main>
   <div style="margin: 4px 0 8px; font-size: 14px;">
@@ -113,10 +113,38 @@ function updateDlAll() {
   dlall.disabled = !items.some(it => it.bytes && it.name);
 }
 
+// トリドールの国内ブランド（写真報告書メーカーの TORIDOLL_BRANDS と同じ考え方。
+// 晩杯屋はトリドール物件として扱わないため入れない）
+const TORIDOLL_BRANDS = [
+  '丸亀製麺', '丸亀製麵', 'コナズ珈琲', "KONA'S", 'KNOWS COFFEE',
+  '肉のヤマ牛', '肉のヤマキ商店', '長田本庄軒', 'とりどーる', '丸醤屋',
+  'ラー麺ずんどう屋', 'ずんどう屋', '豚屋とん一', 'とんかつとん一',
+  '天ぷらまきの', 'まきの', 'ふたば製麺', 'いぶきうどん', '伊吹うどん',
+  '焼きたてコッペ製パン', '焼き立てコッペ製パン', 'ソラノイロ',
+];
+
+// OCRが拾った空白をいったん全部落としてから、
+// 業態名と店舗名の間に全角スペースを入れ直す（トリドール物件のみ）。
+// 例: 丸亀製麺JR有楽町駅店 → 丸亀製麺　JR有楽町駅店
+// ※トリドール以外を半角スペース区切りにするのは未対応（詰めたまま）。
+function applyBrandSpacing(store) {
+  const s = (store || '').replace(/\s+/g, '');   // \s は全角スペースも含む
+  if (!s) return s;
+  // 「KNOWS COFFEE」のように業態名の中に空白があるものは、
+  // 空白を抜いた形で照合し、出力は正しい表記に戻す
+  const hit = TORIDOLL_BRANDS
+    .map(b => ({ name: b, key: b.replace(/\s+/g, '') }))
+    .filter(x => s.startsWith(x.key))
+    .sort((a, b) => b.key.length - a.key.length)[0];   // 「天ぷらまきの」を「まきの」より優先
+  if (!hit) return s;
+  const rest = s.slice(hit.key.length);
+  return rest ? hit.name + '　' + rest : hit.name;
+}
+
 // テキストから店舗名・日付を抽出（Python版と同じ正規表現）
 function extract(text) {
   const storeMatch = text.match(/お客様\s*([\s\S]*?)\s*様/);
-  const store = storeMatch ? storeMatch[1].replace(/\s+/g, '') : '';
+  const store = storeMatch ? applyBrandSpacing(storeMatch[1]) : '';
   const dateMatch = text.match(/施工日時\s*([0-9]{4})年?\s*([0-9]{1,2})月?\s*([0-9]{1,2})日?/);
   const dateStr = dateMatch
     ? `${dateMatch[1]}_${String(+dateMatch[2]).padStart(2, '0')}_${String(+dateMatch[3]).padStart(2, '0')}`
